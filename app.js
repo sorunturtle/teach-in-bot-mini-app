@@ -39,6 +39,10 @@ var TI = (function () {
   function slotSpan(tt, s) { var a = toMin(tt.times[s]); return [a, a + (tt.len || 30)]; }
   function rowSpan(tt, r) { var p = String(r.tm || '').split(' - '); return p.length === 2 ? [toMin(p[0]), toMin(p[1])] : slotSpan(tt, r.s); }
   function meets(a, b) { return a[0] < b[1] && b[0] < a[1]; }
+  // How much one lesson counts: a waktu = 1, a short one like KAR (15 of 30 minutes) = 0.5, the same as on the BOARD in AgihMP
+  // (5.4, his "why izzati is 2? should be 1.5", 23 Dec 2026). Short = less than three quarters of a normal waktu.
+  function worthAt(tt, at) { return at[1] - at[0] < 0.75 * ((tt && tt.len) || 30) ? 0.5 : 1; }
+  function worth(tt, r) { var p = String(r.tm || '').split(' - '); return p.length === 2 ? worthAt(tt, [toMin(p[0]), toMin(p[1])]) : 1; }
   // The name of one row = one lesson of one away teacher, by its START TIME. The school waktu (r.s) is not enough: 07:30
   // and 08:00 of Tahun 1 are both in the school waktu 07:45, so a pick by hand landed on the wrong one of the two.
   function rowKey(r) { return String(r.tm || '').slice(0, 5) + '|' + r.cls + '|' + r.subj + '|' + r.away; }
@@ -73,7 +77,7 @@ var TI = (function () {
     st.teachers.forEach(function (t) { n[t] = (st.joined && st.joined[year] && st.joined[year][t]) || 0; });
     Object.keys(st.days || {}).forEach(function (k) {
       if (k === skip || k.slice(0, 4) !== String(year)) return;
-      (st.days[k].rows || []).forEach(function (r) { if (r.pick && r.pick in n) n[r.pick]++; });
+      (st.days[k].rows || []).forEach(function (r) { if (r.pick && r.pick in n) n[r.pick] += worth(st.tt, r); });
     });
     return n;
   }
@@ -109,12 +113,12 @@ var TI = (function () {
     if (a) a[c.d].forEach(function (es, s) { (es || []).forEach(function (e) { out.push({ at: e.at || slotSpan(c.tt, s), prep: e.prep }); }); });
     return (c.mine[t] = out);
   }
-  // Lessons taught today (a lesson of a Tahun with its own bell counts once, even when it covers two school waktu).
+  // Waktu taught today (a lesson of a Tahun with its own bell counts once, even when it covers two school waktu; KAR = 0.5).
   function teachingToday(c, t) {
     var a = teacherMap(c.tt)[t], seen = {};
     if (!a) return 0;
-    a[c.d].forEach(function (es, s) { (es || []).forEach(function (e) { if (!e.prep) seen[e.at ? 'b' + e.cls + '|' + e.at[0] : 's' + s] = 1; }); });
-    return Object.keys(seen).length;
+    a[c.d].forEach(function (es, s) { (es || []).forEach(function (e) { if (!e.prep) seen[e.at ? 'b' + e.cls + '|' + e.at[0] : 's' + s] = e.at ? worthAt(c.tt, e.at) : 1; }); });
+    return Object.keys(seen).reduce(function (n, x) { return n + seen[x]; }, 0);
   }
   // The school waktu a row covers (one, or more for a lesson of a Tahun with its own bell).
   function cover(row) { return row.ss || [row.s]; }
@@ -143,7 +147,7 @@ var TI = (function () {
   // The free teachers for one row, best first.
   function rank(c, row, given) {
     return c.teachers.filter(function (t) { return free(c, t, row, given); }).map(function (t) {
-      var g = (given[t] || []).length;
+      var g = (given[t] || []).reduce(function (n, x) { return n + worthAt(c.tt, x); }, 0);   // teach ins given today
       return {
         t: t,
         n: c.base[t] + g,                                                     // rule 2
@@ -215,7 +219,7 @@ var TI = (function () {
   // Teach ins of this year for everyone, today's list included.
   function totals(st, k) {
     var n = yearCounts(st, k.slice(0, 4), k);
-    ((st.days[k] && st.days[k].rows) || []).forEach(function (r) { if (r.pick && r.pick in n) n[r.pick]++; });
+    ((st.days[k] && st.days[k].rows) || []).forEach(function (r) { if (r.pick && r.pick in n) n[r.pick] += worth(st.tt, r); });
     return n;
   }
   function slotsOf(st, t, k) { var d = dayIndex(k), a = teacherMap(st.tt)[t]; return a ? a[d] : []; }
@@ -227,7 +231,7 @@ var TI = (function () {
   }
 
   return { DAYS: DAYS, BULAN: BULAN, HARI: HARI, keyOf: keyOf, parseKey: parseKey, dayIndex: dayIndex, dateText: dateText, endTime: endTime,
-    rowKey: rowKey, teacherMap: teacherMap, build: build, candidates: candidates, totals: totals, yearCounts: yearCounts, headStart: headStart, slotsOf: slotsOf, dayLength: dayLength };
+    rowKey: rowKey, worth: worth, teacherMap: teacherMap, build: build, candidates: candidates, totals: totals, yearCounts: yearCounts, headStart: headStart, slotsOf: slotsOf, dayLength: dayLength };
 })();
 if (typeof module !== 'undefined') module.exports = TI;
 
@@ -629,6 +633,7 @@ if (typeof module !== 'undefined') module.exports = TI;
       '<li>Mula-mula sepanjang hari. Datang lewat atau balik awal? Tap nama guru itu di bawah senarai nama, kemudian tap atau sapu jari pada waktu (merah=guru itu tiada di sekolah masa itu).</li>' +
       '<li>Sebab: di halaman guru itu juga (tidak wajib). Nama guru yang bernyala perlahan belum dibuka. Kemudian tekan Submit. Gambar teach in masuk ke topik.</li>' +
       '<li>Mahu guru lain untuk satu waktu? Tap ✏️ di sebelah guru itu dalam SENARAI TEACH IN, kemudian tap nama guru yang free.</li>' +
+      '<li>KAR: guru pada waktu sebelum KAR juga mengajar KAR. Dalam Jumlah teach in, KAR (15 minit) dikira 0.5.</li>' +
       '<li>Nama dengan ✓ sudah dilapor.</li>' +
       '<li>Tidak hadir beberapa hari (cuti)? Tap 📅 Hingga dan pilih hari terakhir. Sehari penuh setiap hari. Dalam SENARAI TEACH IN, ‹ dan › menukar hari; guru boleh ditukar pada setiap hari.</li>' +
       '<li>Nama tiada dalam senarai? Tap ➕ Guru baharu.</li>' +
