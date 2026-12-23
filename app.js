@@ -21,9 +21,11 @@ var TI = (function () {
   function hm(m) { return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0'); }
   function endTime(tt, s) { return hm(toMin(tt.times[s]) + (tt.len || 30)); }
 
-  // BELL TIMES (AgihMP 2.x): a Tahun can have its own times (a 15-minute waktu, another recess). Teach In keeps
-  // counting on the school's waktu; a lesson of such a Tahun sits on every school waktu it overlaps by the clock,
-  // and keeps its own time (at) for the list. With one bell for all, this is exactly as before.
+  // BELL TIMES (AgihMP 2.x): a Tahun can have its own times (a 15-minute waktu, another recess). The boxes "tiada di
+  // sekolah masa itu" are the school's waktu: a lesson of such a Tahun sits on every school waktu it overlaps by the
+  // clock, and keeps its own time (at). Who is FREE is counted by the clock (5.3, 23 Dec 2026), never by the school waktu:
+  // Tahun 1 09:00-09:30 and its KAR 09:30-09:45 both touch the school waktu 09:15-09:45, but not each other. Up to 5.2 a
+  // teacher given the first was "busy" for the second. With one bell for all, everything is exactly as before.
   function where(tt, cl, s) {
     var b = cl.bell;
     if (!b || !b.times || !b.times[s]) return { js: [s] };
@@ -32,6 +34,14 @@ var TI = (function () {
     if (!js.length) { var best = 0; std.forEach(function (x, j) { if (Math.abs(x - a) < Math.abs(std[best] - a)) best = j; }); js.push(best); }
     return { js: js, at: [a, e] };
   }
+
+  // Times as [start, end] in minutes. A row carries its own time ("09:30 - 09:45").
+  function slotSpan(tt, s) { var a = toMin(tt.times[s]); return [a, a + (tt.len || 30)]; }
+  function rowSpan(tt, r) { var p = String(r.tm || '').split(' - '); return p.length === 2 ? [toMin(p[0]), toMin(p[1])] : slotSpan(tt, r.s); }
+  function meets(a, b) { return a[0] < b[1] && b[0] < a[1]; }
+  // The name of one row = one lesson of one away teacher, by its START TIME. The school waktu (r.s) is not enough: 07:30
+  // and 08:00 of Tahun 1 are both in the school waktu 07:45, so a pick by hand landed on the wrong one of the two.
+  function rowKey(r) { return String(r.tm || '').slice(0, 5) + '|' + r.cls + '|' + r.subj + '|' + r.away; }
 
   // teacher -> day -> waktu -> what they do there (classes, and PER waktu marked prep)
   var MAP_FOR = null, MAP = null;
@@ -79,14 +89,25 @@ var TI = (function () {
     newNames.forEach(function (t) { st.joined[year][t] = avg; });
   }
 
+  // Every recess there is, the school's and the one of a Tahun with its own bell: [start, end].
+  function restsOf(tt) {
+    var out = [], add = function (times, lens, rec) { if (rec > 0 && rec < times.length) out.push([toMin(times[rec - 1]) + (+(lens || [])[rec - 1] || tt.len || 30), toMin(times[rec])]); };
+    add(tt.times, null, tt.recessAfter);
+    tt.classes.forEach(function (cl) { if (cl.bell && cl.bell.times) add(cl.bell.times, cl.bell.lens, cl.bell.recessAfter); });
+    return out;
+  }
   // Everything about one day that the rules need.
   function ctx(st, k) {
     var tt = st.tt, d = dayIndex(k), day = st.days[k], awayAt = {};
     (day.away || []).forEach(function (a) { a.s.forEach(function (s) { (awayAt[s] = awayAt[s] || {})[a.t] = true; }); });
-    var gbFrom = -1;
-    // the first waktu at or after the time the Guru Besar comes
-    if (st.gb && st.gb.name && st.gb.time) { gbFrom = tt.times.findIndex(function (x) { return x >= st.gb.time; }); if (gbFrom < 0) gbFrom = tt.times.length; }
-    return { tt: tt, d: d, day: day, awayAt: awayAt, base: yearCounts(st, k.slice(0, 4), k), off: st.off || [], gb: st.gb || {}, gbFrom: gbFrom, teachers: st.teachers };
+    return { tt: tt, d: d, day: day, awayAt: awayAt, base: yearCounts(st, k.slice(0, 4), k), off: st.off || [], gb: st.gb || {}, rests: restsOf(tt), mine: {}, teachers: st.teachers };
+  }
+  // The own waktu of a teacher on this day, with their times: [{ at, prep }].
+  function mineOf(c, t) {
+    if (c.mine[t]) return c.mine[t];
+    var a = teacherMap(c.tt)[t], out = [];
+    if (a) a[c.d].forEach(function (es, s) { (es || []).forEach(function (e) { out.push({ at: e.at || slotSpan(c.tt, s), prep: e.prep }); }); });
+    return (c.mine[t] = out);
   }
   // Lessons taught today (a lesson of a Tahun with its own bell counts once, even when it covers two school waktu).
   function teachingToday(c, t) {
@@ -97,27 +118,27 @@ var TI = (function () {
   }
   // The school waktu a row covers (one, or more for a lesson of a Tahun with its own bell).
   function cover(row) { return row.ss || [row.s]; }
-  // "given": teacher -> the cover of every row already given to them today.
-  function givenAt(given, t, s) { return (given[t] || []).some(function (g) { return g.indexOf(s) >= 0; }); }
-  // Rule 1: may this teacher teach in this row? Free in every school waktu it covers.
+  // The times of a row: one, or two when the KAR right after it is asked for together with it (both).
+  function spans(c, row) { return row.both || [rowSpan(c.tt, row)]; }
+  // "given": teacher -> the time of every row already given to them today.
+  // Rule 1: may this teacher teach in this row? Free for all of its time, by the clock.
   function free(c, t, row, given) {
     if (c.off.indexOf(t) >= 0) return false;
-    var ss = cover(row);
-    if (c.gb.name === t && c.gbFrom > 0 && ss[0] < c.gbFrom) return false;
-    return ss.every(function (s) {
-      if (c.awayAt[s] && c.awayAt[s][t]) return false;
-      if (own(c.tt, t, c.d, s).length) return false;
-      return !givenAt(given, t, s);
+    var at = spans(c, row);
+    if (c.gb.name === t && c.gb.time && at[0][0] < toMin(c.gb.time)) return false;   // the Guru Besar has not come yet
+    if (cover(row).some(function (s) { return c.awayAt[s] && c.awayAt[s][t]; })) return false;
+    return at.every(function (x) {
+      return !mineOf(c, t).some(function (e) { return meets(e.at, x); }) && !(given[t] || []).some(function (g) { return meets(g, x); });
     });
   }
+  // Rule 6: right before or after a lesson of their own, or a teach in of today: less than one waktu in between, and no recess.
   function nextTo(c, t, row, given) {
-    var rec = c.tt.recessAfter, n = c.tt.times.length, ss = cover(row), lo = ss[0], hi = ss[ss.length - 1];
-    return [[lo - 1, lo], [hi + 1, hi]].some(function (p) {
-      var x = p[0], s = p[1];
-      if (x < 0 || x >= n) return false;
-      if (rec && ((x === rec - 1 && s === rec) || (x === rec && s === rec - 1))) return false;   // recess in between
-      return own(c.tt, t, c.d, x).some(function (e) { return !e.prep; }) || givenAt(given, t, x);
-    });
+    var at = spans(c, row), a = at[0][0], b = at[at.length - 1][1], len = c.tt.len || 30;
+    var near = function (x) {
+      var g = x[1] <= a ? [x[1], a] : x[0] >= b ? [b, x[0]] : null;
+      return !!g && g[1] - g[0] < len && !c.rests.some(function (r) { return r[0] >= g[0] && r[1] <= g[1]; });
+    };
+    return mineOf(c, t).some(function (e) { return !e.prep && near(e.at); }) || (given[t] || []).some(near);
   }
   // The free teachers for one row, best first.
   function rank(c, row, given) {
@@ -141,10 +162,9 @@ var TI = (function () {
   function build(st, k) {
     var day = st.days[k], d = dayIndex(k);
     if (!day || d < 0 || !st.tt) return;
-    var tt = st.tt, old = {}, rows = [];
-    (day.rows || []).forEach(function (r) { if (r.hand) old[r.s + '|' + r.cls + '|' + r.subj + '|' + r.away] = r.pick; });
+    var tt = st.tt, rows = [], hands = (day.rows || []).filter(function (r) { return r.hand && r.pick; });
+    var done = [];   // a lesson of a Tahun with its own bell can cover two school waktu: one row for it, also when one teacher has two reports
     (day.away || []).forEach(function (a) {
-      var done = [];   // a lesson of a Tahun with its own bell can cover two school waktu: one row for it
       a.s.forEach(function (s) {
         own(tt, a.t, d, s).forEach(function (e) {
           if (e.prep || done.indexOf(e) >= 0) return;
@@ -157,29 +177,39 @@ var TI = (function () {
       });
     });
     rows.sort(function (a, b) { return a.s - b.s || (a.tm < b.tm ? -1 : a.tm > b.tm ? 1 : 0) || (a.cls < b.cls ? -1 : a.cls > b.cls ? 1 : 0) || (a.away < b.away ? -1 : 1); });
-    var c = ctx(st, k), given = {};
-    var give = function (t, r) { (given[t] = given[t] || []).push(cover(r)); };
+    var c = ctx(st, k), given = {}, here = {};
+    var give = function (t, r) { r.pick = t; (given[t] = given[t] || []).push(rowSpan(tt, r)); };
+    rows.forEach(function (r) { here[rowKey(r)] = true; });
+    // Who was chosen by hand for this row (the last choice counts).
+    var handOf = function (r) {
+      var i, q, key = rowKey(r);
+      for (i = hands.length - 1; i >= 0; i--) if (rowKey(hands[i]) === key) return hands[i].pick;
+      // its time is not on the list any more (a new timetable with other times): the same school waktu, once
+      for (i = hands.length - 1; i >= 0; i--) { q = hands[i]; if (!here[rowKey(q)] && q.s === r.s && q.cls === r.cls && q.subj === r.subj && q.away === r.away) { hands.splice(i, 1); return q.pick; } }
+      return '';
+    };
+    // KAR (taught by the teacher of the waktu before it): the row of KAR right after row r, when nobody has it yet.
+    var karOf = function (r) { return rows.filter(function (q) { return q.follow && !q.pick && q.cls === r.cls && q.away === r.away && q.cs === r.cs + 1; })[0]; };
     day.rows = rows;
     rows.forEach(function (r) {
-      var h = old[r.s + '|' + r.cls + '|' + r.subj + '|' + r.away];
-      if (h && free(c, h, r, given)) { r.pick = h; r.hand = true; give(h, r); }
+      var h = handOf(r);
+      if (h && free(c, h, r, given)) { give(h, r); r.hand = true; }
     });
+    // One teacher takes both: KAR is given together with the waktu before it, so no other row comes in between.
+    rows.forEach(function (r) { var q = r.hand && karOf(r); if (q && free(c, r.pick, q, given)) give(r.pick, q); });
     rows.forEach(function (r) {
-      if (r.hand) return;
-      // KAR (taught by the teacher of the waktu before it): the teacher who teaches in before it stays for it too.
-      var prev = r.follow && rows.filter(function (q) { return q.cls === r.cls && q.away === r.away && q.cs === r.cs - 1 && q.pick; })[0];
-      if (prev && free(c, prev.pick, r, given)) { r.pick = prev.pick; give(prev.pick, r); return; }
-      // The waktu before KAR: first try the teachers who are free for KAR too, so one teacher takes both.
-      var next = rows.filter(function (q) { return q.follow && !q.hand && q.cls === r.cls && q.away === r.away && q.cs === r.cs + 1; })[0];
-      var best = (next && rank(c, Object.assign({}, r, { ss: cover(r).concat(cover(next)).filter(function (x, i, a) { return a.indexOf(x) === i; }).sort(function (a, b) { return a - b; }) }), given)[0]) || rank(c, r, given)[0];
-      r.pick = best ? best.t : '';
+      if (r.pick) return;
+      // the waktu before KAR: first the teachers who are free for KAR too
+      var q = karOf(r), two = q && Object.assign({}, r, { both: [rowSpan(tt, r), rowSpan(tt, q)], ss: cover(r).concat(cover(q)) }), best = two && rank(c, two, given)[0];
+      if (best) { give(best.t, r); give(best.t, q); return; }
+      best = rank(c, r, given)[0];
       if (best) give(best.t, r);
     });
   }
   // Who else could take row i (everyone else's picks stay as they are).
   function candidates(st, k, i) {
     var c = ctx(st, k), rows = st.days[k].rows, given = {};
-    rows.forEach(function (r, j) { if (j !== i && r.pick) (given[r.pick] = given[r.pick] || []).push(cover(r)); });
+    rows.forEach(function (r, j) { if (j !== i && r.pick) (given[r.pick] = given[r.pick] || []).push(rowSpan(c.tt, r)); });
     return rank(c, rows[i], given);
   }
   // Teach ins of this year for everyone, today's list included.
@@ -197,7 +227,7 @@ var TI = (function () {
   }
 
   return { DAYS: DAYS, BULAN: BULAN, HARI: HARI, keyOf: keyOf, parseKey: parseKey, dayIndex: dayIndex, dateText: dateText, endTime: endTime,
-    teacherMap: teacherMap, build: build, candidates: candidates, totals: totals, yearCounts: yearCounts, headStart: headStart, slotsOf: slotsOf, dayLength: dayLength };
+    rowKey: rowKey, teacherMap: teacherMap, build: build, candidates: candidates, totals: totals, yearCounts: yearCounts, headStart: headStart, slotsOf: slotsOf, dayLength: dayLength };
 })();
 if (typeof module !== 'undefined') module.exports = TI;
 
@@ -279,9 +309,8 @@ if (typeof module !== 'undefined') module.exports = TI;
 
   /* ---------- mode 2: the whole Teach In App ---------- */
   var L = null, K = '', TAB = 'siapa', picked = [];   // picked: [{t, on:{s:1}, why}] = the new away teachers
-  var hands = {}, OPEN = -1, LAST = null, CAL = null;
-  var K2 = '', NEWT = false, DELASK = '', WIPEASK = false;   // K2 = the last day of a report of several days (1.61); '' = one day   // CAL: {y, m} = the month shown when the calendar is open (1.57)   // hands: 's|cls|subj|away' -> the teacher picked by hand for that row (1.56)
-  function rowKey(r) { return r.s + '|' + r.cls + '|' + r.subj + '|' + r.away; }
+  var hands = {}, OPEN = -1, LAST = null, CAL = null, rowKey = TI.rowKey;   // the name of a row: its start time, class, MP and the away teacher (1.68)
+  var K2 = '', NEWT = false, DELASK = '', WIPEASK = false;   // K2 = the last day of a report of several days (1.61); '' = one day   // CAL: {y, m} = the month shown when the calendar is open (1.57)   // hands: rowKey -> the teacher picked by hand for that row (1.56)
   function isNew(t) { return picked.some(function (x) { return x.t === t; }); }
   var HARI = TI.HARI, BULAN = TI.BULAN;
   function dayLong(k) { var d = TI.parseKey(k); return HARI[d.getDay()] + ', ' + d.getDate() + ' ' + BULAN[d.getMonth()] + ' ' + d.getFullYear(); }
@@ -336,7 +365,7 @@ if (typeof module !== 'undefined') module.exports = TI;
     days[K] = day;
     if (!day.away.length) return [];
     // a teacher picked by hand stays while still free (the engine's own rule), the same as the bot does it
-    if (!K2) Object.keys(hands).forEach(function (key) { var q = key.split('|'); if (isNew(q[3])) day.rows.push({ s: +q[0], cls: q[1], subj: q[2], away: q[3], pick: hands[key], hand: true }); });
+    if (!K2) Object.keys(hands).forEach(function (key) { var q = key.split('|'); if (isNew(q[3])) day.rows.push({ s: -1, tm: q[0], cls: q[1], subj: q[2], away: q[3], pick: hands[key], hand: true }); });
     var es = { tt: L.es.tt, teachers: L.es.teachers, off: L.es.off, gb: L.es.gb, joined: L.es.joined, days: days };
     TI.build(es, K);
     LAST = es;
